@@ -14,6 +14,7 @@
 		4459485D63964B60BC521877 /* ShortcutRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95FCC36BB6144AC7A9D19526 /* ShortcutRecorder.swift */; };
 		574FABBA70714D02BD467434 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D47F6F3A6564DFC912A3398 /* SettingsView.swift */; };
 		A01EBD4A2C4678B0000A15CC /* SetIME.icon in Resources */ = {isa = PBXBuildFile; fileRef = A01EBD492C4678B0000A15CC /* SetIME.icon */; };
+		B178CC1A2C4678B0000A15CC /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = B178CC192C4678B0000A15CC /* Localizable.xcstrings */; };
 		E9EFBD4A2C4678B0000A15CC /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = E9EFBD492C4678B0000A15CC /* Assets.xcassets */; };
 		E9EFBD4D2C4678B0000A15CC /* Preview Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = E9EFBD4C2C4678B0000A15CC /* Preview Assets.xcassets */; };
 		E9EFBD562C467A8F000A15CC /* Carbon.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E9EFBD552C467A8F000A15CC /* Carbon.framework */; };
@@ -29,6 +30,7 @@
 		95FCC36BB6144AC7A9D19526 /* ShortcutRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutRecorder.swift; sourceTree = "<group>"; };
 		5D47F6F3A6564DFC912A3398 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		A01EBD492C4678B0000A15CC /* SetIME.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = SetIME.icon; sourceTree = "<group>"; };
+		B178CC192C4678B0000A15CC /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
 		E9EFBD492C4678B0000A15CC /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		E9EFBD4C2C4678B0000A15CC /* Preview Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Preview Assets.xcassets"; sourceTree = "<group>"; };
 		E9EFBD4E2C4678B0000A15CC /* setime.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = setime.entitlements; sourceTree = "<group>"; };
@@ -75,6 +77,7 @@
 				5D47F6F3A6564DFC912A3398 /* SettingsView.swift */,
 				0F2EAB91AA5240DA9E3E12E0 /* ConfigManager.swift */,
 				A01EBD492C4678B0000A15CC /* SetIME.icon */,
+				B178CC192C4678B0000A15CC /* Localizable.xcstrings */,
 				E9EFBD492C4678B0000A15CC /* Assets.xcassets */,
 				E9EFBD4E2C4678B0000A15CC /* setime.entitlements */,
 				E9EFBD4B2C4678B0000A15CC /* Preview Content */,
@@ -141,6 +144,8 @@
 			developmentRegion = en;
 			hasScannedForEncodings = 0;
 			knownRegions = (
+				ja,
+				"zh-Hans",
 				en,
 				Base,
 			);
@@ -164,6 +169,7 @@
 			files = (
 				E9EFBD4D2C4678B0000A15CC /* Preview Assets.xcassets in Resources */,
 				A01EBD4A2C4678B0000A15CC /* SetIME.icon in Resources */,
+				B178CC1A2C4678B0000A15CC /* Localizable.xcstrings in Resources */,
 				E9EFBD4A2C4678B0000A15CC /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

@@ -70,7 +70,7 @@ struct SettingsView: View {
                             Image(systemName: "doc.text").foregroundStyle(.secondary)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(configManager.configFileURL.lastPathComponent).font(.headline).lineLimit(1)
-                                Text(configManager.isShared ? "Shared file" : "Local file")
+                                Text(configManager.isShared ? String(localized: "Shared file") : String(localized: "Local file"))
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
@@ -81,10 +81,12 @@ struct SettingsView: View {
                             }.help("Show in Finder")
                         }.help(configManager.getConfigFilePath())
                         HStack {
-                            Button("Copy path") {
+                            Button {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(configManager.getConfigFilePath(), forType: .string)
-                            }
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                            }.help("Copy path").accessibilityLabel("Copy path")
                             Button("Reload") {
                                 configManager.loadConfiguration()
                                 reloadSystemSettings()
@@ -144,9 +146,9 @@ struct SettingsView: View {
     private func chooseFile(shared: Bool) {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.json]
-        panel.prompt = shared ? "Use shared file" : "Import"
-        panel.message = shared ? "Edits will be saved directly to this file." :
-            "Merge shortcuts and delay into the active file."
+        panel.prompt = shared ? String(localized: "Use shared file") : String(localized: "Import")
+        panel.message = shared ? String(localized: "Edits will be saved directly to this file.") :
+            String(localized: "Merge shortcuts and delay into the active file.")
         guard panel.runModal() == .OK, let url = panel.url else { return }
         if shared {
             configManager.useSharedFile(url)
@@ -208,7 +210,8 @@ struct SettingsView: View {
 
     private var delayLabel: String {
         let delay = draftDelay ?? configManager.getModifierOnlyDelay()
-        return delay.formatted(.number.precision(.fractionLength(2...3))) + " s"
+        let value = delay.formatted(.number.precision(.fractionLength(2...3)))
+        return String(localized: "\(value) s")
     }
 
     private var delayBinding: Binding<Double> {

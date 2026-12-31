@@ -32,18 +32,18 @@ struct AppConfig: Codable, Equatable {
 
     func validate() throws {
         guard version == 2, (0...2).contains(modifierOnlyDelay) else {
-            throw ConfigError("Expected a version 2 shortcut file with a delay between 0 and 2 seconds.")
+            throw ConfigError(String(localized: "Expected a version 2 shortcut file with a delay between 0 and 2 seconds."))
         }
         var owners: [String: String] = [:]
         for (id, shortcut) in shortcuts {
             let codes = Set(shortcut.modifiers)
             guard !id.isEmpty, !codes.isEmpty, codes.isSubset(of: ConfigManager.availableModifierCodes),
                   shortcut.keyCode.isEmpty || ConfigManager.availableKeyCodes.contains(shortcut.keyCode) else {
-                throw ConfigError("Invalid shortcut for \(id).")
+                throw ConfigError(String(localized: "Invalid shortcut for \(id)."))
             }
             let chord = (codes.sorted() + [shortcut.keyCode]).joined(separator: "+")
             if let other = owners.updateValue(id, forKey: chord) {
-                throw ConfigError("The same shortcut is assigned to \(id) and \(other). No changes were saved.")
+                throw ConfigError(String(localized: "The same shortcut is assigned to \(id) and \(other). No changes were saved."))
             }
         }
     }
@@ -156,7 +156,7 @@ final class ConfigManager: ObservableObject {
 
     private func activeURL() throws -> URL {
         if isShared && configFileURL == localURL {
-            throw ConfigError("Shared file unavailable. Choose the file again or switch to local settings.")
+            throw ConfigError(String(localized: "Shared file unavailable. Choose the file again or switch to local settings."))
         }
         return configFileURL
     }
@@ -312,7 +312,7 @@ final class ConfigManager: ObservableObject {
 
     /// Get configuration file path (for display to user)
     func getConfigFilePath() -> String {
-        if isShared && configFileURL == localURL { return "Shared file unavailable" }
+        if isShared && configFileURL == localURL { return String(localized: "Shared file unavailable") }
         return configFileURL.path
     }
 

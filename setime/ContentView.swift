@@ -112,7 +112,7 @@ struct ContentView: View {
                                         in: RoundedRectangle(cornerRadius: 9))
                         }
                         .buttonStyle(.plain)
-                        .accessibilityValue(selected ? "Selected" : "Not selected")
+                        .accessibilityValue(selected ? String(localized: "Selected") : String(localized: "Not selected"))
                     }
                 }
                 Picker("Key", selection: $draftKey) {
@@ -136,7 +136,7 @@ struct ContentView: View {
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.accentColor.opacity(0.6)))
             }
             HStack {
-                Button(manualEntry ? "Record shortcut" : "Choose manually") {
+                Button(manualEntry ? String(localized: "Record shortcut") : String(localized: "Choose manually")) {
                     manualEntry.toggle()
                     recorder = ShortcutRecorder()
                     recordingError = false
@@ -198,7 +198,7 @@ struct ContentView: View {
                     }.frame(minHeight: 26).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityValue(currentSourceID == id ? "Current input source" : "")
+                .accessibilityValue(currentSourceID == id ? String(localized: "Current input source") : "")
                 .help("Switch to \(name) · \(id)")
                 if let warning = systemShortcuts?.warning(for: key, modifiers: flags) {
                     Label(warning, systemImage: "exclamationmark.triangle.fill")
@@ -242,8 +242,8 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 12) {
             if !configManager.usingSystemOrder {
                 Text(configManager.followsSystemOrder
-                     ? "System order unavailable. Drag to match the macOS menu."
-                     : "Drag to match the macOS menu order.").foregroundStyle(.secondary)
+                     ? String(localized: "System order unavailable. Drag to match the macOS menu.")
+                     : String(localized: "Drag to match the macOS menu order.")).foregroundStyle(.secondary)
             }
             if systemShortcuts == nil {
                 Text("Couldn’t check macOS shortcut conflicts.").foregroundStyle(.secondary)

@@ -16,7 +16,7 @@ struct NextInputShortcut {
 
     var label: String {
         let prefix = Self.modifiers.filter { flags.contains($0.0) }.map { $0.2 }.joined()
-        return prefix + (Key(carbonKeyCode: UInt32(key))?.description ?? "Key \(key)")
+        return prefix + (Key(carbonKeyCode: UInt32(key))?.description ?? String(localized: "Key \(Int(key))"))
     }
 
     func send(count: Int) {
@@ -149,6 +149,6 @@ struct SystemShortcutConflicts {
         let combo = KeyCombo(key: key, modifiers: modifiers)
         guard enabled.contains(combo) else { return nil }
         let names = named.filter { $0.0 == combo }.map { $0.1 }.sorted()
-        return names.isEmpty ? "Conflicts with a macOS shortcut" : "Conflicts with " + names.joined(separator: ", ")
+        return names.isEmpty ? String(localized: "Conflicts with a macOS shortcut") : String(localized: "Conflicts with \(names.formatted(.list(type: .and)))")
     }
 }

@@ -10,6 +10,7 @@
 		D2DB66CD28684A6CA8FE554C /* ConfigManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F2EAB91AA5240DA9E3E12E0 /* ConfigManager.swift */; };
 		E9EFBD462C4678AF000A15CC /* setimeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9EFBD452C4678AF000A15CC /* setimeApp.swift */; };
 		E9EFBD482C4678AF000A15CC /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9EFBD472C4678AF000A15CC /* ContentView.swift */; };
+		A01EBD4A2C4678B0000A15CC /* SetIME.icon in Resources */ = {isa = PBXBuildFile; fileRef = A01EBD492C4678B0000A15CC /* SetIME.icon */; };
 		E9EFBD4A2C4678B0000A15CC /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = E9EFBD492C4678B0000A15CC /* Assets.xcassets */; };
 		E9EFBD4D2C4678B0000A15CC /* Preview Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = E9EFBD4C2C4678B0000A15CC /* Preview Assets.xcassets */; };
 		E9EFBD562C467A8F000A15CC /* Carbon.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E9EFBD552C467A8F000A15CC /* Carbon.framework */; };
@@ -21,6 +22,7 @@
 		E9EFBD422C4678AF000A15CC /* setime.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = setime.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		E9EFBD452C4678AF000A15CC /* setimeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = setimeApp.swift; sourceTree = "<group>"; };
 		E9EFBD472C4678AF000A15CC /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		A01EBD492C4678B0000A15CC /* SetIME.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = SetIME.icon; sourceTree = "<group>"; };
 		E9EFBD492C4678B0000A15CC /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		E9EFBD4C2C4678B0000A15CC /* Preview Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Preview Assets.xcassets"; sourceTree = "<group>"; };
 		E9EFBD4E2C4678B0000A15CC /* setime.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = setime.entitlements; sourceTree = "<group>"; };
@@ -63,6 +65,7 @@
 				E9EFBD452C4678AF000A15CC /* setimeApp.swift */,
 				E9EFBD472C4678AF000A15CC /* ContentView.swift */,
 				0F2EAB91AA5240DA9E3E12E0 /* ConfigManager.swift */,
+				A01EBD492C4678B0000A15CC /* SetIME.icon */,
 				E9EFBD492C4678B0000A15CC /* Assets.xcassets */,
 				E9EFBD4E2C4678B0000A15CC /* setime.entitlements */,
 				E9EFBD4B2C4678B0000A15CC /* Preview Content */,
@@ -151,6 +154,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				E9EFBD4D2C4678B0000A15CC /* Preview Assets.xcassets in Resources */,
+				A01EBD4A2C4678B0000A15CC /* SetIME.icon in Resources */,
 				E9EFBD4A2C4678B0000A15CC /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -296,7 +300,7 @@
 		E9EFBD522C4678B0000A15CC /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_APPICON_NAME = SetIME;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = NO;
 				CODE_SIGN_ENTITLEMENTS = setime/setime.entitlements;
@@ -327,7 +331,7 @@
 		E9EFBD532C4678B0000A15CC /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_APPICON_NAME = SetIME;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = NO;
 				CODE_SIGN_ENTITLEMENTS = setime/setime.entitlements;

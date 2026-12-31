@@ -1,0 +1,18 @@
+{
+  "fill": {"automatic-gradient": "extended-srgb:0.00000,0.43000,0.61000,1.00000"},
+  "groups": [{
+    "layers": [
+      {"image-name": "Options.svg", "name": "Other input sources"}
+    ],
+    "specular": false,
+    "translucency": {"enabled": false, "value": 0.5}
+  }, {
+    "layers": [
+      {"image-name": "Triangle.svg", "name": "Triangle"},
+      {"image-name": "IME.svg", "name": "IME"}
+    ],
+    "shadow": {"kind": "layer-color", "opacity": 0.45},
+    "translucency": {"enabled": false, "value": 0.5}
+  }],
+  "supported-platforms": {"squares": ["macOS"]}
+}

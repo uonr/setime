@@ -5,35 +5,53 @@ import Carbon
 
 // MARK: - Configuration Models
 
-/// Represents a single input method configuration
-struct InputMethodConfig: Codable {
-    let id: String
-    let keyCode: String?
-    
+struct ConfigError: LocalizedError {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
+}
+
+struct Shortcut: Codable, Equatable {
+    let keyCode: String
+    let modifiers: [String]
+
     enum CodingKeys: String, CodingKey {
-        case id
         case keyCode = "key_code"
+        case modifiers
     }
 }
 
-/// Main configuration structure for the application
-struct AppConfig: Codable {
-    var inputMethods: [InputMethodConfig]
-    var hotKeyModifiers: [String]
-    var modifierOnlyDelay: Double?
-    var followSystemOrder: Bool?
-    
+struct AppConfig: Codable, Equatable {
+    var version = 2
+    var shortcuts: [String: Shortcut] = [:]
+    var modifierOnlyDelay = 0.12
+
     enum CodingKeys: String, CodingKey {
-        case inputMethods = "input_methods"
-        case hotKeyModifiers = "hotkey_modifiers"
-        case followSystemOrder = "follow_system_order"
+        case version, shortcuts
         case modifierOnlyDelay = "modifier_only_delay"
+    }
+
+    func validate() throws {
+        guard version == 2, (0...2).contains(modifierOnlyDelay) else {
+            throw ConfigError("Expected a version 2 shortcut file with a delay between 0 and 2 seconds.")
+        }
+        var owners: [String: String] = [:]
+        for (id, shortcut) in shortcuts {
+            let codes = Set(shortcut.modifiers)
+            guard !id.isEmpty, !codes.isEmpty, codes.isSubset(of: ConfigManager.availableModifierCodes),
+                  shortcut.keyCode.isEmpty || ConfigManager.availableKeyCodes.contains(shortcut.keyCode) else {
+                throw ConfigError("Invalid shortcut for \(id).")
+            }
+            let chord = (codes.sorted() + [shortcut.keyCode]).joined(separator: "+")
+            if let other = owners.updateValue(id, forKey: chord) {
+                throw ConfigError("The same shortcut is assigned to \(id) and \(other). No changes were saved.")
+            }
+        }
     }
 }
 
 // MARK: - Configuration Manager
 
-class ConfigManager: ObservableObject {
+final class ConfigManager: ObservableObject {
     static let shared = ConfigManager()
     static let availableKeyCodes = [
         "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
@@ -41,82 +59,159 @@ class ConfigManager: ObservableObject {
         "1", "2", "3", "4", "5", "6", "7", "8", "9", "0"
     ]
     static let availableModifierCodes = ["command", "shift", "option", "control"]
-    static let defaultModifierOnlyDelay = 0.12
-    
-    @Published var config: AppConfig?
+    @Published private(set) var config = AppConfig()
     @Published var configurationErrorMessage: String?
-    private let configFileName = "setime_config.json"
-    
-    private init() {
-        loadConfiguration()
-    }
-    
-    /// Get configuration file path
-    private var configFileURL: URL {
-        let documentsPath = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        return documentsPath.appendingPathComponent(configFileName)
-    }
-    
-    /// Load configuration file
-    func loadConfiguration() {
-        configurationErrorMessage = nil
+    @Published private(set) var usingSystemOrder = false
+    @Published private(set) var followsSystemOrder: Bool
+    @Published private(set) var configFileURL: URL
+    private let defaults: UserDefaults
+    private let localURL: URL
+    private var scopedURL: URL?
+    private static let bookmarkKey = "sharedShortcutBookmark"
+    var isShared: Bool { defaults.data(forKey: Self.bookmarkKey) != nil }
 
-        // First try to load from Documents directory
-        if FileManager.default.fileExists(atPath: configFileURL.path) {
-            loadConfigFromURL(configFileURL)
+    init(defaults: UserDefaults = .standard, directory: URL = FileManager.default.urls(
+        for: .documentDirectory, in: .userDomainMask)[0]) {
+        self.defaults = defaults
+        localURL = directory.appendingPathComponent("setime-shortcuts.json")
+        configFileURL = localURL
+        followsSystemOrder = defaults.object(forKey: "followSystemOrder") as? Bool ?? true
+        if let bookmark = defaults.data(forKey: Self.bookmarkKey) {
+            do {
+                try restoreSharedFile(bookmark)
+            } catch { report(error) }
         } else {
-            // If no configuration file is found, create default configuration
-            createDefaultConfiguration()
+            useLocalFile()
         }
     }
-    
-    /// Load configuration from specified URL
-    private func loadConfigFromURL(_ url: URL) {
+
+    deinit { scopedURL?.stopAccessingSecurityScopedResource() }
+
+    // MARK: - Shared and local files
+
+    private func report(_ error: Error) {
+        configurationErrorMessage = error.localizedDescription
+    }
+
+    private static func read(_ url: URL) throws -> AppConfig {
+        let data = try Data(contentsOf: url)
+        let value = try JSONDecoder().decode(AppConfig.self, from: data)
+        try value.validate()
+        return value
+    }
+
+    private static func write(_ value: AppConfig, to url: URL) throws {
+        try value.validate()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        try encoder.encode(value).write(to: url, options: .atomic)
+    }
+
+    private func restoreSharedFile(_ bookmark: Data) throws {
+        var stale = false
+        let url = try URL(resolvingBookmarkData: bookmark, options: [.withSecurityScope, .withoutUI],
+                          relativeTo: nil, bookmarkDataIsStale: &stale)
+        try activate(url, renewBookmark: stale)
+    }
+
+    private func activate(_ url: URL, renewBookmark: Bool) throws {
+        let accessing = url.startAccessingSecurityScopedResource()
         do {
-            let data = try Data(contentsOf: url)
-            let decoder = JSONDecoder()
-            self.config = try decoder.decode(AppConfig.self, from: data)
-            print("Configuration loaded successfully from: \(url.path)")
+            let value = try Self.read(url)
+            if renewBookmark {
+                let data = try url.bookmarkData(options: .withSecurityScope,
+                                                includingResourceValuesForKeys: nil, relativeTo: nil)
+                defaults.set(data, forKey: Self.bookmarkKey)
+            }
+            scopedURL?.stopAccessingSecurityScopedResource()
+            scopedURL = accessing ? url : nil
+            configFileURL = url
+            config = value
+            configurationErrorMessage = nil
         } catch {
-            print("Failed to load configuration: \(error)")
-            configurationErrorMessage = """
-            Failed to load configuration file:
-            \(url.path)
-
-            \(error.localizedDescription)
-
-            The existing file was left unchanged.
-            """
+            if accessing { url.stopAccessingSecurityScopedResource() }
+            throw error
         }
     }
-    
-    /// Create and save default configuration
-    private func createDefaultConfiguration() {
-        let availableInputMethods = menuSources() ?? getAvailableInputMethods()
-        
-        // Automatically assign hotkeys for the first few input methods
-        let keyMappings = ["c", "d", "f", "g", "h", "j", "k", "l"]
-        
-        let inputMethodConfigs = availableInputMethods.enumerated().map { index, inputMethod in
-            let keyCode = index < keyMappings.count ? keyMappings[index] : nil
-            return InputMethodConfig(
-                id: inputMethod.id,
-                keyCode: keyCode
-            )
-        }
-        
-        let defaultConfig = AppConfig(
-            inputMethods: inputMethodConfigs,
-            hotKeyModifiers: ["command", "shift"],
-            modifierOnlyDelay: Self.defaultModifierOnlyDelay
-        )
-        
-        self.config = defaultConfig
-        saveConfiguration()
-        
-        print("Auto-generated configuration with \(inputMethodConfigs.count) input methods")
+
+    func useSharedFile(_ url: URL) {
+        if url.standardizedFileURL == localURL.standardizedFileURL { useLocalFile(); return }
+        do { try activate(url, renewBookmark: true) } catch { report(error) }
     }
-    
+
+    func useLocalFile() {
+        do {
+            if !FileManager.default.fileExists(atPath: localURL.path) {
+                try Self.write(AppConfig(), to: localURL)
+            }
+            let value = try Self.read(localURL)
+            scopedURL?.stopAccessingSecurityScopedResource()
+            scopedURL = nil
+            defaults.removeObject(forKey: Self.bookmarkKey)
+            configFileURL = localURL
+            config = value
+            configurationErrorMessage = nil
+        } catch { report(error) }
+    }
+
+    private func activeURL() throws -> URL {
+        if isShared && configFileURL == localURL {
+            throw ConfigError("Shared file unavailable. Choose the file again or switch to local settings.")
+        }
+        return configFileURL
+    }
+
+    func loadConfiguration() {
+        do {
+            if configFileURL == localURL, let bookmark = defaults.data(forKey: Self.bookmarkKey) {
+                try restoreSharedFile(bookmark)
+                return
+            }
+            let value = try Self.read(activeURL())
+            if config != value { config = value }
+        } catch { report(error) }
+    }
+
+    func exportConfiguration(to url: URL) {
+        do {
+            let latest = try Self.read(activeURL())
+            try Self.write(latest, to: url)
+        } catch { report(error) }
+    }
+
+    func importConfiguration(from url: URL) {
+        do {
+            let imported = try Self.read(url)
+            edit { current in
+                current.shortcuts.merge(imported.shortcuts) { _, new in new }
+                current.modifierOnlyDelay = imported.modifierOnlyDelay
+            }
+        } catch { report(error) }
+    }
+
+    // Read the latest disk version inside the coordinated write so another Mac's
+    // changes to unrelated input sources survive a local edit.
+    private func edit(_ change: (inout AppConfig) -> Void) {
+        do {
+            let url = try activeURL()
+            var coordinationError: NSError?
+            var result: Result<AppConfig, Error>?
+            NSFileCoordinator().coordinate(writingItemAt: url, options: .forMerging,
+                                            error: &coordinationError) { target in
+                result = Result {
+                    var current = try Self.read(target)
+                    change(&current)
+                    try Self.write(current, to: target)
+                    return current
+                }
+            }
+            if let coordinationError { throw coordinationError }
+            if let result { config = try result.get() }
+        } catch { report(error) }
+    }
+
+    // MARK: - Local input sources
+
     // The public TIS list enumerates enabled sources in registration order.
     // Resolve the private UI-order function at runtime so older systems can fall back.
     private typealias CopyMenuSources = @convention(c) () -> Unmanaged<CFArray>?
@@ -153,82 +248,46 @@ class ConfigManager: ObservableObject {
         return menu
     }
 
-    var followsSystemOrder: Bool { config?.followSystemOrder ?? true }
-    @Published private(set) var usingSystemOrder = false
-
     func setFollowSystemOrder(_ enabled: Bool) {
-        guard var config else { return }
-        config.followSystemOrder = enabled
-        self.config = config
-        saveConfiguration()
+        if !enabled && defaults.stringArray(forKey: "manualOrder") == nil {
+            defaults.set(getInputMethodList().map { $0.0 }, forKey: "manualOrder")
+        }
+        defaults.set(enabled, forKey: "followSystemOrder")
+        followsSystemOrder = enabled
     }
 
-    /// Save current configuration to file
-    func saveConfiguration() {
-        guard let config = self.config else { return }
-        
-        do {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = .prettyPrinted
-            let data = try encoder.encode(config)
-            try data.write(to: configFileURL)
-            print("Configuration saved successfully to: \(configFileURL.path)")
-        } catch {
-            print("Failed to save configuration: \(error)")
-        }
-    }
-    
-    /// Get input method list converted to application format
     func getInputMethodList() -> [(String, Key?)] {
-        guard let config = self.config else { return [] }
-        
         let menu = followsSystemOrder ? menuSources() : nil
         if usingSystemOrder != (menu != nil) { usingSystemOrder = menu != nil }
-        // Keep disabled sources in the file so re-enabling one restores its shortcut.
-        if let menu {
-            return menu.map { ($0.id, convertStringToKey(getInputMethodKeyCode(for: $0.id))) }
-        }
-        return config.inputMethods.map { inputMethod in
-            let key = convertStringToKey(inputMethod.keyCode)
-            return (inputMethod.id, key)
-        }
+        let ids = menu?.map(\.id) ?? localOrder(getAvailableInputMethods().map(\.id))
+        return ids.map { ($0, convertStringToKey(getInputMethodKeyCode(for: $0))) }
     }
 
-    /// Get configured key code string for an input method.
-    /// nil means disabled; an empty string means modifier-only.
-    func getInputMethodKeyCode(for id: String) -> String? {
-        guard let config = self.config else { return nil }
-        return config.inputMethods.first(where: { $0.id == id })?.keyCode ?? nil
+    func localOrder(_ installed: [String]) -> [String] {
+        let saved = defaults.stringArray(forKey: "manualOrder") ?? []
+        var remaining = Set(installed)
+        return (saved + installed).filter { remaining.remove($0) != nil }
     }
 
-    /// Get the input method assigned to the modifier-only shortcut, if any.
-    func getModifierOnlyInputMethodId() -> String? {
-        guard let config = self.config else { return nil }
-        return config.inputMethods.first(where: { $0.keyCode == "" })?.id
+    func getInputMethodKeyCode(for id: String) -> String? { config.shortcuts[id]?.keyCode }
+
+    func getModifiers(for id: String) -> NSEvent.ModifierFlags {
+        Self.flags(for: config.shortcuts[id]?.modifiers ?? [])
     }
 
-    /// Get configured modifier key code strings
-    func getHotKeyModifierCodes() -> [String] {
-        guard let config = self.config else { return ["command", "shift"] }
-        return config.hotKeyModifiers
+    func duplicateShortcut(for id: String, keyCode: String?, modifiers: NSEvent.ModifierFlags) -> String? {
+        guard let keyCode else { return nil }
+        return config.shortcuts.first {
+            $0.key != id && $0.value.keyCode == keyCode && Self.flags(for: $0.value.modifiers) == modifiers
+        }?.key
     }
 
-    /// Get the delay before a modifier-only shortcut fires.
-    func getModifierOnlyDelay() -> TimeInterval {
-        guard let delay = config?.modifierOnlyDelay else {
-            return Self.defaultModifierOnlyDelay
-        }
+    func getModifierOnlyDelay() -> TimeInterval { config.modifierOnlyDelay }
 
-        return Self.normalizedModifierOnlyDelay(delay)
-    }
-    
-    /// Get hotkey modifier keys
-    func getModifiers() -> NSEvent.ModifierFlags {
-        guard let config = self.config else { return [.command, .shift] }
-        
+    static func flags(for codes: [String]) -> NSEvent.ModifierFlags {
         var modifiers: NSEvent.ModifierFlags = []
-        
-        for modifier in config.hotKeyModifiers {
+
+        for modifier in codes {
             switch modifier.lowercased() {
             case "command", "cmd":
                 modifiers.insert(.command)
@@ -242,188 +301,39 @@ class ConfigManager: ObservableObject {
                 break
             }
         }
-        
+
         return modifiers.isEmpty ? [.command, .shift] : modifiers
     }
-    
-    /// Convert string to Key enum
-    private func convertStringToKey(_ keyString: String?) -> Key? {
-        guard let keyString = keyString?.lowercased() else { return nil }
-        
-        switch keyString {
-        case "a": return .a
-        case "b": return .b
-        case "c": return .c
-        case "d": return .d
-        case "e": return .e
-        case "f": return .f
-        case "g": return .g
-        case "h": return .h
-        case "i": return .i
-        case "j": return .j
-        case "k": return .k
-        case "l": return .l
-        case "m": return .m
-        case "n": return .n
-        case "o": return .o
-        case "p": return .p
-        case "q": return .q
-        case "r": return .r
-        case "s": return .s
-        case "t": return .t
-        case "u": return .u
-        case "v": return .v
-        case "w": return .w
-        case "x": return .x
-        case "y": return .y
-        case "z": return .z
-        case "1": return .one
-        case "2": return .two
-        case "3": return .three
-        case "4": return .four
-        case "5": return .five
-        case "6": return .six
-        case "7": return .seven
-        case "8": return .eight
-        case "9": return .nine
-        case "0": return .zero
-        default: return nil
-        }
+
+    func convertStringToKey(_ keyString: String?) -> Key? {
+        guard let code = keyString?.lowercased(), Self.availableKeyCodes.contains(code) else { return nil }
+        return Key(string: code)
     }
-    
+
     /// Get configuration file path (for display to user)
     func getConfigFilePath() -> String {
+        if isShared && configFileURL == localURL { return "Shared file unavailable" }
         return configFileURL.path
     }
-    
+
     /// Get display name by input method ID
     func getInputMethodDisplayName(for id: String) -> String {
         let availableInputMethods = getAvailableInputMethods()
         return availableInputMethods.first(where: { $0.id == id })?.name ?? id
     }
-    
-    /// Update input method order and save to configuration file
+
     func updateInputMethodOrder(_ newOrder: [(String, Key?)]) {
-        guard var config = self.config else { return }
-        
-        // Create hotkey mapping dictionary
-        let keyMappings = Dictionary(uniqueKeysWithValues: config.inputMethods.map { 
-            ($0.id, $0.keyCode) 
-        })
-        
-        // Rebuild input method configuration array based on new order
-        let newInputMethodConfigs = newOrder.map { (id, _) in
-            InputMethodConfig(
-                id: id,
-                keyCode: keyMappings[id] ?? nil
-            )
-        }
-        
-        // Update configuration
-        config.inputMethods = newInputMethodConfigs
-        self.config = config
-        
-        // Save to file
-        saveConfiguration()
-        
-        print("Input method order updated and saved to configuration file")
+        defaults.set(newOrder.map { $0.0 }, forKey: "manualOrder")
     }
 
-    /// Update one input method hotkey and save to configuration file
-    func updateInputMethodHotKey(id: String, keyCode: String?) {
-        guard var config = self.config else { return }
-
-        let normalizedKeyCode = keyCode?.lowercased()
-        let nextKeyCode: String?
-        if normalizedKeyCode == "" {
-            nextKeyCode = ""
-        } else {
-            nextKeyCode = normalizedKeyCode.flatMap { key in
-                Self.availableKeyCodes.contains(key) ? key : nil
-            }
+    func updateInputMethodHotKey(id: String, keyCode: String?, modifiers: NSEvent.ModifierFlags) {
+        let codes = Self.availableModifierCodes.filter { modifiers.contains(Self.flags(for: [$0])) }
+        edit { config in
+            config.shortcuts[id] = keyCode.map { Shortcut(keyCode: $0.lowercased(), modifiers: codes) }
         }
-
-        if !config.inputMethods.contains(where: { $0.id == id }) {
-            config.inputMethods.append(InputMethodConfig(id: id, keyCode: nil))
-        }
-        config.inputMethods = config.inputMethods.map { inputMethod in
-            if inputMethod.id == id {
-                return InputMethodConfig(id: inputMethod.id, keyCode: nextKeyCode)
-            }
-
-            if let nextKeyCode, inputMethod.keyCode == nextKeyCode {
-                return InputMethodConfig(id: inputMethod.id, keyCode: nil)
-            }
-
-            return inputMethod
-        }
-
-        self.config = config
-        saveConfiguration()
     }
 
-    /// Update global hotkey modifiers and save to configuration file
-    func updateHotKeyModifiers(_ modifiers: [String]) {
-        guard var config = self.config else { return }
-
-        let normalizedModifiers = Self.availableModifierCodes.filter { modifier in
-            modifiers.contains(modifier)
-        }
-
-        config.hotKeyModifiers = normalizedModifiers.isEmpty
-            ? ["command", "shift"]
-            : normalizedModifiers
-        self.config = config
-        saveConfiguration()
-    }
-
-    /// Update modifier-only shortcut delay and save to configuration file.
     func updateModifierOnlyDelay(_ delay: Double) {
-        guard var config = self.config else { return }
-
-        config.modifierOnlyDelay = Self.normalizedModifierOnlyDelay(delay)
-        self.config = config
-        saveConfiguration()
-    }
-
-    private static func normalizedModifierOnlyDelay(_ delay: Double) -> Double {
-        min(max(delay, 0), 2)
-    }
-    
-    /// Regenerate configuration file (based on current system input methods)
-    func regenerateConfiguration() {
-        print("Regenerating configuration file...")
-        
-        // Save current hotkey mappings
-        let currentKeyMappings: [String: String?] = config?.inputMethods.reduce(into: [:]) { result, inputMethod in
-            result[inputMethod.id] = inputMethod.keyCode
-        } ?? [:]
-        
-        let availableInputMethods = (followsSystemOrder ? menuSources() : nil) ?? getAvailableInputMethods()
-        let keyMappings = ["c", "d", "f", "g", "h", "j", "k", "l"]
-        
-        let assigned = Set(currentKeyMappings.values.compactMap { $0 })
-        let inputMethodConfigs = availableInputMethods.enumerated().map { index, inputMethod in
-            let suggested = index < keyMappings.count ? keyMappings[index] : nil
-            let keyCode = currentKeyMappings[inputMethod.id] ?? suggested.flatMap {
-                assigned.contains($0) ? nil : $0
-            }
-            return InputMethodConfig(
-                id: inputMethod.id,
-                keyCode: keyCode
-            )
-        }
-        
-        let newConfig = AppConfig(
-            inputMethods: inputMethodConfigs,
-            hotKeyModifiers: config?.hotKeyModifiers ?? ["command", "shift"],
-            modifierOnlyDelay: config?.modifierOnlyDelay ?? Self.defaultModifierOnlyDelay,
-            followSystemOrder: config?.followSystemOrder
-        )
-        
-        self.config = newConfig
-        saveConfiguration()
-        
-        print("Regeneration complete with \(inputMethodConfigs.count) input methods")
+        edit { $0.modifierOnlyDelay = min(max(delay, 0), 2) }
     }
 }

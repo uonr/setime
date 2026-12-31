@@ -4,323 +4,334 @@ import Carbon
 import CoreGraphics
 import Foundation
 import HotKey
-import ServiceManagement
 import SwiftUI
 
-struct NextInputShortcut {
-    let key: CGKeyCode
-    let flags: CGEventFlags
-
-    static let modifiers: [(CGEventFlags, Int, String)] = [
-        (.maskControl, kVK_Control, "⌃"),
-        (.maskAlternate, kVK_Option, "⌥"),
-        (.maskShift, kVK_Shift, "⇧"),
-        (.maskCommand, kVK_Command, "⌘"),
-        (.maskSecondaryFn, kVK_Function, "fn ")
-    ]
-
-    var label: String {
-        let prefix = Self.modifiers.filter { flags.contains($0.0) }.map { $0.2 }.joined()
-        return prefix + (Key(carbonKeyCode: UInt32(key))?.description ?? "Key \(key)")
-    }
-
-    enum Status {
-        case active(NextInputShortcut)
-        case disabled
-        case unavailable
-    }
-
-    // Symbolic hotkey 61 selects the next source. 60 selects the previous one.
-    // Query the live binding because defaults may be absent from the preferences file.
-    private typealias IsEnabled = @convention(c) (Int32) -> Bool
-    private typealias GetValue = @convention(c) (Int32, UnsafeMutablePointer<UInt16>,
-        UnsafeMutablePointer<UInt16>, UnsafeMutablePointer<UInt32>) -> Int32
-
-    static func read() -> Status {
-        let handle = UnsafeMutableRawPointer(bitPattern: -2)
-        if let check = dlsym(handle, "CGSIsSymbolicHotKeyEnabled"),
-           let get = dlsym(handle, "CGSGetSymbolicHotKeyValue") {
-            let enabled = unsafeBitCast(check, to: IsEnabled.self)
-            guard enabled(61) else { return .disabled }
-            var character: UInt16 = 0, key: UInt16 = 0
-            var flags: UInt32 = 0
-            let readValue = unsafeBitCast(get, to: GetValue.self)
-            guard readValue(61, &character, &key, &flags) == 0 else { return .unavailable }
-            return validate(key: Int(key), modifiers: Int(flags))
-        }
-
-        let domain = UserDefaults.standard.persistentDomain(forName: "com.apple.symbolichotkeys")
-        let bindings = domain?["AppleSymbolicHotKeys"] as? [String: Any]
-        guard let item = bindings?["61"] as? [String: Any],
-              let enabled = item["enabled"] as? Bool else { return .unavailable }
-        guard enabled else { return .disabled }
-        guard let value = item["value"] as? [String: Any],
-              let params = value["parameters"] as? [Int], params.count == 3 else { return .unavailable }
-        return validate(key: params[1], modifiers: params[2])
-    }
-
-    static func validate(key: Int, modifiers: Int) -> Status {
-        guard key != 0xffff else { return .disabled }
-        guard (0...127).contains(key), modifiers >= 0,
-              !Self.modifiers.contains(where: { $0.1 == key }) else { return .unavailable }
-        let flags = CGEventFlags(rawValue: UInt64(modifiers))
-        let supported = Self.modifiers.reduce(CGEventFlags.maskNumericPad) { $0.union($1.0) }
-        guard flags.isSubset(of: supported) else { return .unavailable }
-        return .active(NextInputShortcut(key: CGKeyCode(key), flags: flags))
-    }
-}
-
 struct ContentView: View {
+    @State private var recordingMonitor: Any?
+    @State private var recorder = ShortcutRecorder()
+    @State private var manualEntry = false
+    @State private var recordingError = false
+
+    @State private var systemShortcuts: SystemShortcutConflicts?
     @State private var nextShortcut: NextInputShortcut.Status = .unavailable
 
     private static let disabledShortcutValue = "__disabled__"
-    private static let delayFormatter: NumberFormatter = {
-        let formatter = NumberFormatter()
-        formatter.minimum = 0
-        formatter.maximum = 2
-        formatter.minimumFractionDigits = 0
-        formatter.maximumFractionDigits = 3
-        formatter.numberStyle = .decimal
-        return formatter
-    }()
-
     @State private var inputText = ""
     @StateObject private var configManager = ConfigManager.shared
-    @State private var orderedInputSourceIdList:
-        [(
-            String,
-            Key?
-        )] = []
+    @State private var inputMethods: [(String, Key?)] = []
     @State private var hotKeyList: [HotKey] = []
     @State private var localModifierOnlyMonitor: Any?
     @State private var globalModifierOnlyMonitor: Any?
-    @State private var modifierOnlyShortcutIsPressed = false
     @State private var pendingModifierOnlyShortcut: DispatchWorkItem?
-    @State private var suppressModifierOnlyUntilRelease = false
     @State private var showAccessibilityPermissionAlert = false
-    @State private var launchAtLoginEnabled = false
-    @State private var launchAtLoginRequiresApproval = false
-    @State private var launchAtLoginErrorMessage: String?
+    @State private var currentSourceID = ""
+    @State private var showingSettings = false
+    @State private var editingID: String?
+    @State private var draftModifiers: NSEvent.ModifierFlags = []
+    @State private var draftKey = ""
+    @State private var modifierTargets: [UInt: String] = [:]
+    @State private var chord = ModifierChord()
+
+    private static let modifierKeys: [(flag: NSEvent.ModifierFlags, symbol: String, name: String)] = [
+        (.control, "⌃", "Control"), (.option, "⌥", "Option"),
+        (.shift, "⇧", "Shift"), (.command, "⌘", "Command")
+    ]
+
+    private func configurationAlert(inSettings: Bool) -> Binding<Bool> {
+        Binding(get: {
+            showingSettings == inSettings && configManager.configurationErrorMessage != nil
+        }, set: { presented in
+            if !presented { configManager.configurationErrorMessage = nil }
+        })
+    }
+
+    // MARK: - Shortcut editor
+
+    private func startRecording() {
+        guard recordingMonitor == nil else { return }
+        stopModifierOnlyMonitor()
+        hotKeyList.removeAll()
+        recorder = ShortcutRecorder()
+        recordingError = false
+        manualEntry = false
+        recordingMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { event in
+            guard editingID != nil, !manualEntry else { return event }
+            if event.type == .keyDown && event.isARepeat { return nil }
+            let action = recorder.record(key: event.keyCode, flags: event.modifierFlags,
+                                         isModifier: event.type == .flagsChanged)
+            switch action {
+            case .pass: return event
+            case .cancel: editingID = nil
+            case .clear: draftKey = Self.disabledShortcutValue; recordingError = false
+            case .invalid: recordingError = true
+            case .bind(let flags, let key):
+                draftModifiers = flags
+                draftKey = key
+                recordingError = false
+            }
+            return nil
+        }
+    }
+
+    private func stopRecording() {
+        guard let recordingMonitor else { return }
+        NSEvent.removeMonitor(recordingMonitor)
+        self.recordingMonitor = nil
+        registerHotKeys()
+    }
+
+    private func shortcutCaps(_ flags: NSEvent.ModifierFlags, code: String) -> some View {
+        HStack(spacing: 4) {
+            ForEach(Self.modifierKeys, id: \.name) { item in
+                if flags.contains(item.flag) { keycap(item.symbol) }
+            }
+            if !code.isEmpty { keycap(code.uppercased()) }
+        }.fixedSize()
+    }
+
+    private func shortcutEditor(_ id: String) -> some View {
+        let key = draftKey == Self.disabledShortcutValue ? nil : draftKey
+        let unchanged = key == configManager.getInputMethodKeyCode(for: id) && (key == nil || draftModifiers == configManager.getModifiers(for: id))
+        let duplicate = configManager.duplicateShortcut(for: id, keyCode: key, modifiers: draftModifiers)
+        return VStack(alignment: .leading, spacing: 14) {
+            Text(configManager.getInputMethodDisplayName(for: id)).font(.headline)
+            if manualEntry {
+                HStack(spacing: 6) {
+                    ForEach(Self.modifierKeys, id: \.name) { item in
+                        let selected = draftModifiers.contains(item.flag)
+                        Button {
+                            draftModifiers.formSymmetricDifference(item.flag)
+                        } label: {
+                            VStack(spacing: 3) {
+                                Text(item.symbol).font(.title2)
+                                Text(item.name).font(.caption)
+                            }
+                            .frame(width: 75, height: 54)
+                            .foregroundStyle(selected ? Color.white : Color.primary)
+                            .background(selected ? Color.accentColor : Color.secondary.opacity(0.12),
+                                        in: RoundedRectangle(cornerRadius: 9))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityValue(selected ? "Selected" : "Not selected")
+                    }
+                }
+                Picker("Key", selection: $draftKey) {
+                    Text("Off").tag(Self.disabledShortcutValue)
+                    Text("Modifiers only").tag("")
+                    Divider()
+                    ForEach(ConfigManager.availableKeyCodes, id: \.self) { Text($0.uppercased()).tag($0) }
+                }
+            } else {
+                VStack(spacing: 8) {
+                    if let key {
+                        shortcutCaps(draftModifiers, code: key)
+                    } else {
+                        Text("Press a shortcut").font(.headline)
+                    }
+                    Text("Use modifiers alone or with a letter or number.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 82)
+                .background(Color.accentColor.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.accentColor.opacity(0.6)))
+            }
+            HStack {
+                Button(manualEntry ? "Record shortcut" : "Choose manually") {
+                    manualEntry.toggle()
+                    recorder = ShortcutRecorder()
+                    recordingError = false
+                }.buttonStyle(.link)
+                Spacer()
+                Button("Clear") {
+                    draftKey = Self.disabledShortcutValue
+                    recordingError = false
+                }.disabled(key == nil)
+            }
+            if recordingError {
+                Text("Use ⌃, ⌥, ⇧ or ⌘ with an optional A–Z or 0–9 key.").foregroundStyle(.orange)
+            } else if draftModifiers.isEmpty && key != nil {
+                Text("Choose at least one modifier.").foregroundStyle(.secondary)
+            } else if let duplicate {
+                Text("Already assigned to \(configManager.getInputMethodDisplayName(for: duplicate)).")
+                    .foregroundStyle(.orange)
+            } else if let warning = systemShortcuts?.warning(
+                for: configManager.convertStringToKey(key), modifiers: draftModifiers
+            ) {
+                Label(warning, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            } else if key == "" {
+                Text("Hold for \(configManager.getModifierOnlyDelay(), specifier: "%.2f") seconds to switch.")
+                    .foregroundStyle(.secondary)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { editingID = nil }.keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    configManager.updateInputMethodHotKey(id: id, keyCode: key,
+                        modifiers: draftModifiers.isEmpty ? configManager.getModifiers(for: id) : draftModifiers)
+                    editingID = nil
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(unchanged || recordingError || (draftModifiers.isEmpty && key != nil) || duplicate != nil)
+            }
+        }.padding(18).frame(width: 354)
+            .onAppear(perform: startRecording)
+            .onDisappear(perform: stopRecording)
+    }
+
+    // MARK: - Input source list
+
+    private func sourceRow(_ id: String, key: Key?) -> some View {
+        let flags = configManager.getModifiers(for: id)
+        let code = configManager.getInputMethodKeyCode(for: id)
+        let name = configManager.getInputMethodDisplayName(for: id)
+        return HStack(spacing: 14) {
+            if !configManager.usingSystemOrder {
+                Image(systemName: "line.3.horizontal").foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Button { setInputSource(targetInputSourceId: id) } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "play.fill").font(.caption).foregroundStyle(.green)
+                            .opacity(currentSourceID == id ? 1 : 0)
+                        Text(name).font(.body.weight(.semibold)).lineLimit(1)
+                        Spacer(minLength: 0)
+                    }.frame(minHeight: 26).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(currentSourceID == id ? "Current input source" : "")
+                .help("Switch to \(name) · \(id)")
+                if let warning = systemShortcuts?.warning(for: key, modifiers: flags) {
+                    Label(warning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, 16)
+                } else if code == "" {
+                    Text("Modifiers only").font(.caption).foregroundStyle(.secondary).padding(.leading, 16)
+                }
+            }
+            Spacer(minLength: 8)
+            Button {
+                draftModifiers = flags
+                draftKey = code?.lowercased() ?? Self.disabledShortcutValue
+                editingID = id
+            } label: {
+                HStack(spacing: 4) {
+                    if let code {
+                        shortcutCaps(flags, code: code)
+                    } else {
+                        Text("Set shortcut").foregroundStyle(.secondary)
+                    }
+                    Image(systemName: "chevron.down").font(.caption2).foregroundStyle(.secondary)
+                }.padding(.vertical, 5).contentShape(Rectangle())
+            }
+            .fixedSize()
+            .buttonStyle(.plain).help("Edit shortcut for \(name)")
+            .popover(isPresented: Binding(get: { editingID == id }, set: { if !$0 { editingID = nil } })) {
+                shortcutEditor(id)
+            }
+        }.frame(minHeight: 40).padding(.horizontal, 2)
+    }
+
+    private func keycap(_ symbol: String) -> some View {
+        Text(symbol).font(.system(size: 15, weight: .medium, design: .rounded))
+            .frame(width: 29, height: 28)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(.secondary.opacity(0.18)))
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 12) {
+            if !configManager.usingSystemOrder {
+                Text(configManager.followsSystemOrder
+                     ? "System order unavailable. Drag to match the macOS menu."
+                     : "Drag to match the macOS menu order.").foregroundStyle(.secondary)
+            }
+            if systemShortcuts == nil {
+                Text("Couldn’t check macOS shortcut conflicts.").foregroundStyle(.secondary)
+            }
+            List {
+                ForEach(inputMethods, id: \.0) { item in
+                    sourceRow(item.0, key: item.1)
+                        .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+                }
+                .onMove(perform: configManager.usingSystemOrder ? nil : moveInputMethods)
+            }
+            .listStyle(.plain)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(.secondary.opacity(0.18)))
+            .frame(height: CGFloat(max(1, min(inputMethods.count, 8))) * 52 + 6)
+            .overlay {
+                if inputMethods.isEmpty {
+                    Text("No input sources available").foregroundStyle(.secondary)
+                }
+            }
             HStack(spacing: 10) {
-                Image(systemName: "globe")
-                    .imageScale(.large)
-                    .foregroundStyle(.tint)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("setIME")
-                        .font(.title2)
-                        .fontWeight(.semibold)
-                    Text("Assign shortcuts and switch input methods.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                Image(systemName: "keyboard").foregroundStyle(.secondary)
+                TextField("Type here to test your shortcuts", text: $inputText).textFieldStyle(.plain)
+                if !inputText.isEmpty {
+                    Button { inputText = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).foregroundStyle(.secondary).help("Clear")
                 }
-
+            }.padding(12).background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+            HStack {
+                switch nextShortcut {
+                case .active(let shortcut):
+                    Label("Next input source  \(shortcut.label)", systemImage: "arrow.right.circle")
+                        .foregroundStyle(.secondary)
+                case .disabled:
+                    Label("Enable “Select next source in Input menu” in Keyboard Shortcuts → Input Sources.",
+                          systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                case .unavailable:
+                    Label("Cannot read the next input source shortcut.", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                }
                 Spacer()
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Configuration")
-                    .font(.headline)
-
-                HStack {
-                    TextField("", text: .constant(configManager.getConfigFilePath()))
-                        .font(.caption)
-                        .monospaced()
-                        .textFieldStyle(.plain)
-                        .padding(6)
-                        .background(Color.gray.opacity(0.1))
-                        .cornerRadius(6)
-
-                    Button {
-                        let pasteboard = NSPasteboard.general
-                        pasteboard.clearContents()
-                        pasteboard.setString(configManager.getConfigFilePath(), forType: .string)
-                    } label: {
-                        Image(systemName: "doc.on.clipboard")
+                Button("Keyboard Settings…") {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
+                        NSWorkspace.shared.open(url)
                     }
-                    .buttonStyle(.borderless)
-                    .help("Copy path to clipboard")
-                }
-
-                HStack(spacing: 8) {
-                    Button("Reload") {
-                        configManager.loadConfiguration()
-                        nextShortcut = NextInputShortcut.read()
-                        refreshConfiguredInputMethods()
-                    }
-
-                    Button("Regenerate") {
-                        configManager.regenerateConfiguration()
-                        refreshConfiguredInputMethods()
-                    }
-                }
-
-                Toggle("Open at Login", isOn: launchAtLoginBinding())
-
-                HStack {
-                    switch nextShortcut {
-                    case .active(let shortcut):
-                        Text("Next input source: \(shortcut.label)")
-                            .foregroundStyle(.secondary)
-                    case .disabled:
-                        Label("Enable “Select next source in Input menu” in Keyboard Shortcuts → Input Sources.",
-                              systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                    case .unavailable:
-                        Label("Cannot read the next input source shortcut. Check Keyboard Shortcuts → Input Sources.",
-                              systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                    }
-                    Button("Keyboard Settings") {
-                        if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
-                            NSWorkspace.shared.open(url)
-                        }
-                    }
-                }
-                .font(.caption)
-
-                if launchAtLoginRequiresApproval {
-                    HStack(spacing: 8) {
-                        Text("Approve setIME in Login Items to finish enabling this.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-
-                        Button("Open Login Items") {
-                            openLoginItemsSettings()
-                        }
-                        .font(.caption)
-                    }
-                }
-            }
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Shortcut Modifiers")
-                    .font(.headline)
-
-                HStack(spacing: 12) {
-                    ForEach(ConfigManager.availableModifierCodes, id: \.self) { modifier in
-                        Toggle(modifierDisplayName(modifier), isOn: modifierBinding(for: modifier))
-                    }
-                }
-
-                HStack(spacing: 8) {
-                    Text("None delay")
-                    TextField(
-                        "0.12",
-                        value: modifierOnlyDelayBinding(),
-                        formatter: Self.delayFormatter
-                    )
-                    .frame(width: 72)
-                    Text("seconds")
-                        .foregroundColor(.secondary)
-                }
-
-                Text("At least one modifier is required. Changes are saved immediately.")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Test Input")
-                    .font(.headline)
-                TextField("Type here to test the current input method", text: $inputText)
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Input Methods")
-                        .font(.headline)
-                    Spacer()
-                    Toggle("Follow macOS order", isOn: Binding(
-                        get: { configManager.followsSystemOrder },
-                        set: { enabled in
-                            configManager.setFollowSystemOrder(enabled)
-                            refreshConfiguredInputMethods()
-                        }
-                    ))
-                }
-
-                if !configManager.usingSystemOrder {
-                    Text(configManager.followsSystemOrder
-                         ? "System order unavailable. Drag to match the macOS menu."
-                         : "Drag to match the macOS menu order.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-
-                List {
-                    ForEach(
-                        Array(orderedInputSourceIdList.enumerated()),
-                        id: \.element.0
-                    ) { _, element in
-                        let (id, _) = element
-
-                        HStack(spacing: 12) {
-                            if !configManager.usingSystemOrder {
-                                Image(systemName: "line.3.horizontal")
-                                    .foregroundColor(.secondary)
-                            }
-
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(configManager.getInputMethodDisplayName(for: id))
-                                    .fontWeight(.medium)
-                                Text(verbatim: id)
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Text(verbatim: hotKeyDescription(for: id))
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-
-                            Spacer()
-
-                            Picker("Shortcut", selection: hotKeyBinding(for: id)) {
-                                Text("Disable").tag(Self.disabledShortcutValue)
-                                Text("None").tag("")
-                                ForEach(ConfigManager.availableKeyCodes, id: \.self) { keyCode in
-                                    Text(keyCode.uppercased()).tag(keyCode)
-                                }
-                            }
-                            .labelsHidden()
-                            .frame(width: 112)
-
-                            Button("Switch Now") {
-                                setInputSource(targetInputSourceId: id)
-                            }
-                        }
-                        .padding(.vertical, 6)
-                        .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
-                    }
-                    .onMove(perform: configManager.usingSystemOrder ? nil : moveInputMethods)
-                }
-                .listStyle(.plain)
-                .frame(minHeight: 220, maxHeight: 380)
+                }.buttonStyle(.link)
+            }.font(.caption)
+        }
+        .padding(16)
+        .frame(minWidth: 480, idealWidth: 510, maxWidth: 800)
+        .navigationTitle("setIME")
+        .toolbar {
+            Button {
+                showingSettings = true
+            } label: {
+                Label("Settings", systemImage: "gearshape")
+            }.keyboardShortcut(",", modifiers: .command).help("Settings")
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .sheet(isPresented: $showingSettings) {
+            SettingsView(configManager: configManager, errorPresented: configurationAlert(inSettings: true),
+                         refreshConfiguredInputMethods: refreshConfiguredInputMethods) {
+                refreshSystemShortcuts()
+                refreshSystemOrder()
             }
         }
-        .padding(18)
-        .frame(minWidth: 640, minHeight: 620)
+        .onChange(of: configManager.config.shortcuts) { _, _ in
+            refreshConfiguredInputMethods()
+        }
         .onAppear {
-            nextShortcut = NextInputShortcut.read()
+            refreshSystemShortcuts()
             refreshConfiguredInputMethods()
 
-            // Print configuration file path for user reference
-            print("Configuration file path: \(configManager.getConfigFilePath())")
-
             checkAccessibilityPermission()
-            refreshLaunchAtLoginState()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            editingID = nil
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            nextShortcut = NextInputShortcut.read()
+            if configManager.isShared { configManager.loadConfiguration() }
+            refreshSystemShortcuts()
             refreshSystemOrder()
+        }
+        .onReceive(DistributedNotificationCenter.default().publisher(
+            for: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String)
+        ).receive(on: RunLoop.main)) { _ in
+            currentSourceID = getCurrentInputMethodId()
         }
         .onReceive(DistributedNotificationCenter.default().publisher(
             for: Notification.Name(kTISNotifyEnabledKeyboardInputSourcesChanged as String)
@@ -328,21 +339,10 @@ struct ContentView: View {
             refreshSystemOrder()
         }
         .onDisappear {
+            stopRecording()
             stopModifierOnlyMonitor()
         }
-        .alert(
-            "Configuration Error",
-            isPresented: Binding(
-                get: {
-                    configManager.configurationErrorMessage != nil
-                },
-                set: { isPresented in
-                    if !isPresented {
-                        configManager.configurationErrorMessage = nil
-                    }
-                }
-            )
-        ) {
+        .alert("Configuration Error", isPresented: configurationAlert(inSettings: false)) {
             Button("OK", role: .cancel) {}
         } message: {
             Text(configManager.configurationErrorMessage ?? "")
@@ -356,88 +356,20 @@ struct ContentView: View {
         } message: {
             Text("setIME needs Accessibility permission to send the keyboard events used for switching input methods.")
         }
-        .alert(
-            "Login Item Error",
-            isPresented: Binding(
-                get: {
-                    launchAtLoginErrorMessage != nil
-                },
-                set: { isPresented in
-                    if !isPresented {
-                        launchAtLoginErrorMessage = nil
-                    }
-                }
-            )
-        ) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(launchAtLoginErrorMessage ?? "")
-        }
     }
 
-    func launchAtLoginBinding() -> Binding<Bool> {
-        Binding(
-            get: {
-                launchAtLoginEnabled
-            },
-            set: { isEnabled in
-                updateLaunchAtLogin(isEnabled: isEnabled)
-            }
-        )
-    }
-
-    func refreshLaunchAtLoginState() {
-        switch SMAppService.mainApp.status {
-        case .enabled:
-            launchAtLoginEnabled = true
-            launchAtLoginRequiresApproval = false
-        case .requiresApproval:
-            launchAtLoginEnabled = false
-            launchAtLoginRequiresApproval = true
-        default:
-            launchAtLoginEnabled = false
-            launchAtLoginRequiresApproval = false
-        }
-    }
-
-    func updateLaunchAtLogin(isEnabled: Bool) {
-        do {
-            if isEnabled {
-                try SMAppService.mainApp.register()
-            } else {
-                try SMAppService.mainApp.unregister()
-            }
-        } catch {
-            launchAtLoginErrorMessage = error.localizedDescription
-        }
-
-        refreshLaunchAtLoginState()
-    }
-
-    func openLoginItemsSettings() {
-        guard
-            let url = URL(
-                string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
-            )
-        else {
-            return
-        }
-
-        NSWorkspace.shared.open(url)
-    }
-
-    func checkAccessibilityPermission() {
+    private func checkAccessibilityPermission() {
         showAccessibilityPermissionAlert = !AXIsProcessTrusted()
     }
 
-    func requestAccessibilityPermission() {
+    private func requestAccessibilityPermission() {
         let options = [
             kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true
         ] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
     }
 
-    func openAccessibilitySettings() {
+    private func openAccessibilitySettings() {
         guard
             let url = URL(
                 string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
@@ -449,111 +381,38 @@ struct ContentView: View {
         NSWorkspace.shared.open(url)
     }
 
-    func refreshSystemOrder() {
-        guard configManager.followsSystemOrder else { return }
+    private func refreshSystemShortcuts() {
+        currentSourceID = getCurrentInputMethodId()
+        nextShortcut = NextInputShortcut.read()
+        systemShortcuts = SystemShortcutConflicts.read()
+    }
+
+    private func refreshSystemOrder() {
         let updated = configManager.getInputMethodList()
-        guard !orderedInputSourceIdList.elementsEqual(updated, by: { $0.0 == $1.0 }) else { return }
-        orderedInputSourceIdList = updated
+        guard !inputMethods.elementsEqual(updated, by: { $0.0 == $1.0 }) else { return }
+        inputMethods = updated
         registerHotKeys()
     }
 
-    func refreshConfiguredInputMethods() {
-        orderedInputSourceIdList = configManager.getInputMethodList()
+    private func refreshConfiguredInputMethods() {
+        inputMethods = configManager.getInputMethodList()
         registerHotKeys()
     }
 
-    func hotKeyBinding(for id: String) -> Binding<String> {
-        Binding(
-            get: {
-                configManager.getInputMethodKeyCode(for: id) ?? Self.disabledShortcutValue
-            },
-            set: { keyCode in
-                configManager.updateInputMethodHotKey(
-                    id: id,
-                    keyCode: keyCode == Self.disabledShortcutValue ? nil : keyCode
-                )
-                refreshConfiguredInputMethods()
-            }
-        )
-    }
+    // MARK: - Global shortcuts
 
-    func modifierBinding(for modifier: String) -> Binding<Bool> {
-        Binding(
-            get: {
-                configManager.getHotKeyModifierCodes().contains(modifier)
-            },
-            set: { isEnabled in
-                var modifiers = configManager.getHotKeyModifierCodes()
-
-                if isEnabled {
-                    if !modifiers.contains(modifier) {
-                        modifiers.append(modifier)
-                    }
-                } else {
-                    guard modifiers.count > 1 else {
-                        return
-                    }
-                    modifiers.removeAll(where: { $0 == modifier })
-                }
-
-                configManager.updateHotKeyModifiers(modifiers)
-                registerHotKeys()
-            }
-        )
-    }
-
-    func modifierOnlyDelayBinding() -> Binding<Double> {
-        Binding(
-            get: {
-                configManager.getModifierOnlyDelay()
-            },
-            set: { delay in
-                configManager.updateModifierOnlyDelay(delay)
-            }
-        )
-    }
-
-    func modifierDisplayName(_ modifier: String) -> String {
-        switch modifier {
-        case "command":
-            return "Command"
-        case "shift":
-            return "Shift"
-        case "option":
-            return "Option"
-        case "control":
-            return "Control"
-        default:
-            return modifier.capitalized
-        }
-    }
-
-    func hotKeyDescription(for id: String) -> String {
-        let modifiers = configManager.getHotKeyModifierCodes()
-            .map(modifierDisplayName)
-            .joined(separator: " + ")
-        guard let keyCode = configManager.getInputMethodKeyCode(for: id) else {
-            return "Shortcut: Disable"
-        }
-
-        guard !keyCode.isEmpty else {
-            return "Shortcut: \(modifiers)"
-        }
-
-        return "Shortcut: \(modifiers) + \(keyCode.uppercased())"
-    }
-    
-    func registerHotKeys() {
-        let modifiers = configManager.getModifiers()
+    private func registerHotKeys() {
+        guard recordingMonitor == nil else { return }
         stopModifierOnlyMonitor()
+        modifierTargets.removeAll()
 
         hotKeyList.removeAll()
-        hotKeyList = orderedInputSourceIdList.compactMap {
-            (
-                id,
-                maybeKey
-            ) in
+        hotKeyList = inputMethods.compactMap { id, maybeKey in
+            let modifiers = configManager.getModifiers(for: id)
             guard let key = maybeKey else {
+                if configManager.getInputMethodKeyCode(for: id) == "" {
+                    modifierTargets[modifiers.rawValue] = id
+                }
                 return nil
             }
             let hotKey = HotKey(
@@ -562,7 +421,7 @@ struct ContentView: View {
             )
             hotKey.keyDownHandler = {
                 cancelPendingModifierOnlyShortcut()
-                suppressModifierOnlyUntilRelease = true
+                chord.suppressed = true
                 setInputSource(
                     targetInputSourceId: id
                 )
@@ -571,19 +430,11 @@ struct ContentView: View {
         }
 
         registerModifierOnlyMonitor()
-
-        print("Registered \(hotKeyList.count) hotkeys with modifiers: \(modifiers)")
     }
 
-    func registerModifierOnlyMonitor() {
-        guard configManager.getModifierOnlyInputMethodId() != nil else {
-            modifierOnlyShortcutIsPressed = false
-            suppressModifierOnlyUntilRelease = false
-            cancelPendingModifierOnlyShortcut()
-            return
-        }
-
-        let mask: NSEvent.EventTypeMask = .flagsChanged
+    private func registerModifierOnlyMonitor() {
+        guard !modifierTargets.isEmpty else { return }
+        let mask: NSEvent.EventTypeMask = [.flagsChanged, .keyDown]
         localModifierOnlyMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { event in
             handleModifierOnlyEvent(event)
             return event
@@ -595,7 +446,8 @@ struct ContentView: View {
         }
     }
 
-    func stopModifierOnlyMonitor() {
+    private func stopModifierOnlyMonitor() {
+        chord = ModifierChord()
         cancelPendingModifierOnlyShortcut()
 
         if let localModifierOnlyMonitor {
@@ -609,39 +461,16 @@ struct ContentView: View {
         }
     }
 
-    func handleModifierOnlyEvent(_ event: NSEvent) {
-        let activeModifiers = event.modifierFlags.intersection(shortcutModifierMask())
-        let expectedModifiers = configManager.getModifiers().intersection(shortcutModifierMask())
-
-        if suppressModifierOnlyUntilRelease {
-            if activeModifiers.isSuperset(of: expectedModifiers) {
-                return
-            }
-
-            suppressModifierOnlyUntilRelease = false
-            modifierOnlyShortcutIsPressed = false
-        }
-
-        let isPressed = activeModifiers == expectedModifiers
-
-        guard isPressed != modifierOnlyShortcutIsPressed else {
-            return
-        }
-
-        modifierOnlyShortcutIsPressed = isPressed
-
-        guard isPressed else {
-            return
-        }
-
-        scheduleModifierOnlyShortcut()
-    }
-
-    func scheduleModifierOnlyShortcut() {
+    private func handleModifierOnlyEvent(_ event: NSEvent) {
+        let active = event.modifierFlags.intersection(shortcutModifierMask())
+        guard event.type == .keyDown || active != chord.held else { return }
         cancelPendingModifierOnlyShortcut()
-
+        guard chord.shouldSchedule(active, keyDown: event.type == .keyDown),
+              let id = modifierTargets[active.rawValue] else { return }
         let workItem = DispatchWorkItem {
-            triggerModifierOnlyShortcut()
+            guard chord.held == active, !chord.suppressed else { return }
+            chord.suppressed = true
+            setInputSource(targetInputSourceId: id)
         }
         pendingModifierOnlyShortcut = workItem
         DispatchQueue.main.asyncAfter(
@@ -650,96 +479,34 @@ struct ContentView: View {
         )
     }
 
-    func cancelPendingModifierOnlyShortcut() {
+    private func cancelPendingModifierOnlyShortcut() {
         pendingModifierOnlyShortcut?.cancel()
         pendingModifierOnlyShortcut = nil
     }
 
-    func triggerModifierOnlyShortcut() {
-        guard let targetInputSourceId = configManager.getModifierOnlyInputMethodId() else {
-            return
-        }
-
-        suppressModifierOnlyUntilRelease = true
-        setInputSource(targetInputSourceId: targetInputSourceId)
-    }
-
-    func shortcutModifierMask() -> NSEvent.ModifierFlags {
+    private func shortcutModifierMask() -> NSEvent.ModifierFlags {
         [.command, .shift, .option, .control]
     }
 
-    // Drag to reorder input methods
-    func moveInputMethods(from source: IndexSet, to destination: Int) {
-        orderedInputSourceIdList.move(fromOffsets: source, toOffset: destination)
-        
-        // Sync update to configuration manager
-        configManager.updateInputMethodOrder(orderedInputSourceIdList)
+    private func moveInputMethods(from source: IndexSet, to destination: Int) {
+        inputMethods.move(fromOffsets: source, toOffset: destination)
+
+        configManager.updateInputMethodOrder(inputMethods)
     }
-    
-    func setInputSource(
-        targetInputSourceId: String
-    ) {
-        let inputSourceIdList = orderedInputSourceIdList.map({
-            $0.0
-        })
-        let currentInputMode = getCurrentInputMethodId()
-        guard
-            let currentPosition = inputSourceIdList.firstIndex(
-                of: currentInputMode
-            )
-        else {
-            print(
-                "Unknown current"
-            )
-            return
-        }
-        guard
-            let targetPosition = inputSourceIdList.firstIndex(
-                of: targetInputSourceId
-            )
-        else {
-            print(
-                "Unknown target"
-            )
-            return
-        }
-        guard currentPosition != targetPosition else { return }
+
+    private func setInputSource(targetInputSourceId: String) {
+        let ids = inputMethods.map { $0.0 }
+        guard let current = ids.firstIndex(of: getCurrentInputMethodId()),
+              let target = ids.firstIndex(of: targetInputSourceId),
+              current != target else { return }
         guard case .active(let shortcut) = nextShortcut else {
             NSSound.beep()
             return
         }
-        let count = (targetPosition - currentPosition + inputSourceIdList.count) % inputSourceIdList.count
-        simulateKeyPress(shortcut, count: count)
+        shortcut.send(count: (target - current + ids.count) % ids.count)
     }
 
-    func simulateKeyPress(_ shortcut: NextInputShortcut, count: Int) {
-        let source = CGEventSource(stateID: .hidSystemState)
-        let modifiers = NextInputShortcut.modifiers.filter { shortcut.flags.contains($0.0) }
-        var flags = CGEventFlags()
-
-        func post(_ key: CGKeyCode, down: Bool, flags: CGEventFlags) {
-            let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: down)
-            event?.flags = flags
-            event?.post(tap: .cghidEventTap)
-        }
-
-        for (flag, key, _) in modifiers {
-            flags.insert(flag)
-            post(CGKeyCode(key), down: true, flags: flags)
-        }
-        for _ in 0..<count {
-            post(shortcut.key, down: true, flags: shortcut.flags)
-            usleep(16000)
-            post(shortcut.key, down: false, flags: shortcut.flags)
-        }
-        usleep(16000)
-        for (flag, key, _) in modifiers.reversed() {
-            flags.remove(flag)
-            post(CGKeyCode(key), down: false, flags: flags)
-        }
-    }
-
-    func getCurrentInputMethodId() -> String {
+    private func getCurrentInputMethodId() -> String {
         let kbdType = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
         if let id = TISGetInputSourceProperty(
             kbdType,

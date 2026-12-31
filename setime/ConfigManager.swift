@@ -21,10 +21,12 @@ struct AppConfig: Codable {
     var inputMethods: [InputMethodConfig]
     var hotKeyModifiers: [String]
     var modifierOnlyDelay: Double?
+    var followSystemOrder: Bool?
     
     enum CodingKeys: String, CodingKey {
         case inputMethods = "input_methods"
         case hotKeyModifiers = "hotkey_modifiers"
+        case followSystemOrder = "follow_system_order"
         case modifierOnlyDelay = "modifier_only_delay"
     }
 }
@@ -90,7 +92,7 @@ class ConfigManager: ObservableObject {
     
     /// Create and save default configuration
     private func createDefaultConfiguration() {
-        let availableInputMethods = getAvailableInputMethods()
+        let availableInputMethods = menuSources() ?? getAvailableInputMethods()
         
         // Automatically assign hotkeys for the first few input methods
         let keyMappings = ["c", "d", "f", "g", "h", "j", "k", "l"]
@@ -115,38 +117,52 @@ class ConfigManager: ObservableObject {
         print("Auto-generated configuration with \(inputMethodConfigs.count) input methods")
     }
     
-    /// Get list of available input methods from system
-    private func getAvailableInputMethods() -> [(id: String, name: String)] {
-        let inputSourceNSArray = TISCreateInputSourceList(nil, false).takeRetainedValue() as NSArray
-        let inputSources = inputSourceNSArray as! [TISInputSource]
-        
-        let filteredInputSources = inputSources.filter { source in
-            guard let cfType = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsSelectCapable) else {
-                return false
+    // The public TIS list enumerates enabled sources in registration order.
+    // Resolve the private UI-order function at runtime so older systems can fall back.
+    private typealias CopyMenuSources = @convention(c) () -> Unmanaged<CFArray>?
+    private static let copyMenuSources: CopyMenuSources? = {
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2),
+                                 "_TSMCopySelectableInputSourcesInUIOrder") else { return nil }
+        return unsafeBitCast(symbol, to: CopyMenuSources.self)
+    }()
+
+    private static func keyboardSources(_ list: CFArray) -> [(id: String, name: String)] {
+        let sources = list as! [TISInputSource]
+        return sources.compactMap { source in
+            func property(_ key: CFString) -> AnyObject? {
+                guard let value = TISGetInputSourceProperty(source, key) else { return nil }
+                return Unmanaged<AnyObject>.fromOpaque(value).takeUnretainedValue()
             }
-            return Unmanaged<AnyObject>.fromOpaque(cfType).takeUnretainedValue() as! Bool
-        }
-        
-        return filteredInputSources.compactMap { source in
-            guard
-                let localizedName = TISGetInputSourceProperty(source, kTISPropertyLocalizedName),
-                let inputSourceID = TISGetInputSourceProperty(source, kTISPropertyInputSourceID)
-            else {
-                return nil
-            }
-            
-            let name = Unmanaged<CFString>.fromOpaque(localizedName).takeUnretainedValue() as String
-            let id = Unmanaged<CFString>.fromOpaque(inputSourceID).takeUnretainedValue() as String
-            
-            // Only include input methods and keyboard layouts
-            if id.contains("inputmethod") || id.contains("keylayout") {
-                return (id: id, name: name)
-            }
-            
-            return nil
+            guard property(kTISPropertyInputSourceIsSelectCapable) as? Bool == true,
+                  property(kTISPropertyInputSourceCategory) as? String == kTISCategoryKeyboardInputSource as String,
+                  let id = property(kTISPropertyInputSourceID) as? String else { return nil }
+            return (id, property(kTISPropertyLocalizedName) as? String ?? id)
         }
     }
-    
+
+    private func getAvailableInputMethods() -> [(id: String, name: String)] {
+        Self.keyboardSources(TISCreateInputSourceList(nil, false).takeRetainedValue())
+    }
+
+    private func menuSources() -> [(id: String, name: String)]? {
+        guard let list = Self.copyMenuSources?()?.takeRetainedValue() else { return nil }
+        let menu = Self.keyboardSources(list)
+        let ids = Set(menu.map(\.id))
+        guard !menu.isEmpty, ids.count == menu.count,
+              ids == Set(getAvailableInputMethods().map(\.id)) else { return nil }
+        return menu
+    }
+
+    var followsSystemOrder: Bool { config?.followSystemOrder ?? true }
+    @Published private(set) var usingSystemOrder = false
+
+    func setFollowSystemOrder(_ enabled: Bool) {
+        guard var config else { return }
+        config.followSystemOrder = enabled
+        self.config = config
+        saveConfiguration()
+    }
+
     /// Save current configuration to file
     func saveConfiguration() {
         guard let config = self.config else { return }
@@ -166,6 +182,12 @@ class ConfigManager: ObservableObject {
     func getInputMethodList() -> [(String, Key?)] {
         guard let config = self.config else { return [] }
         
+        let menu = followsSystemOrder ? menuSources() : nil
+        if usingSystemOrder != (menu != nil) { usingSystemOrder = menu != nil }
+        // Keep disabled sources in the file so re-enabling one restores its shortcut.
+        if let menu {
+            return menu.map { ($0.id, convertStringToKey(getInputMethodKeyCode(for: $0.id))) }
+        }
         return config.inputMethods.map { inputMethod in
             let key = convertStringToKey(inputMethod.keyCode)
             return (inputMethod.id, key)
@@ -321,6 +343,9 @@ class ConfigManager: ObservableObject {
             }
         }
 
+        if !config.inputMethods.contains(where: { $0.id == id }) {
+            config.inputMethods.append(InputMethodConfig(id: id, keyCode: nil))
+        }
         config.inputMethods = config.inputMethods.map { inputMethod in
             if inputMethod.id == id {
                 return InputMethodConfig(id: inputMethod.id, keyCode: nextKeyCode)
@@ -374,12 +399,15 @@ class ConfigManager: ObservableObject {
             result[inputMethod.id] = inputMethod.keyCode
         } ?? [:]
         
-        let availableInputMethods = getAvailableInputMethods()
+        let availableInputMethods = (followsSystemOrder ? menuSources() : nil) ?? getAvailableInputMethods()
         let keyMappings = ["c", "d", "f", "g", "h", "j", "k", "l"]
         
+        let assigned = Set(currentKeyMappings.values.compactMap { $0 })
         let inputMethodConfigs = availableInputMethods.enumerated().map { index, inputMethod in
-            // Prefer existing hotkey mappings, otherwise auto-assign
-            let keyCode = currentKeyMappings[inputMethod.id] ?? (index < keyMappings.count ? keyMappings[index] : nil)
+            let suggested = index < keyMappings.count ? keyMappings[index] : nil
+            let keyCode = currentKeyMappings[inputMethod.id] ?? suggested.flatMap {
+                assigned.contains($0) ? nil : $0
+            }
             return InputMethodConfig(
                 id: inputMethod.id,
                 keyCode: keyCode
@@ -389,7 +417,8 @@ class ConfigManager: ObservableObject {
         let newConfig = AppConfig(
             inputMethods: inputMethodConfigs,
             hotKeyModifiers: config?.hotKeyModifiers ?? ["command", "shift"],
-            modifierOnlyDelay: config?.modifierOnlyDelay ?? Self.defaultModifierOnlyDelay
+            modifierOnlyDelay: config?.modifierOnlyDelay ?? Self.defaultModifierOnlyDelay,
+            followSystemOrder: config?.followSystemOrder
         )
         
         self.config = newConfig

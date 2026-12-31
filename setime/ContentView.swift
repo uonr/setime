@@ -7,7 +7,72 @@ import HotKey
 import ServiceManagement
 import SwiftUI
 
+struct NextInputShortcut {
+    let key: CGKeyCode
+    let flags: CGEventFlags
+
+    static let modifiers: [(CGEventFlags, Int, String)] = [
+        (.maskControl, kVK_Control, "⌃"),
+        (.maskAlternate, kVK_Option, "⌥"),
+        (.maskShift, kVK_Shift, "⇧"),
+        (.maskCommand, kVK_Command, "⌘"),
+        (.maskSecondaryFn, kVK_Function, "fn ")
+    ]
+
+    var label: String {
+        let prefix = Self.modifiers.filter { flags.contains($0.0) }.map { $0.2 }.joined()
+        return prefix + (Key(carbonKeyCode: UInt32(key))?.description ?? "Key \(key)")
+    }
+
+    enum Status {
+        case active(NextInputShortcut)
+        case disabled
+        case unavailable
+    }
+
+    // Symbolic hotkey 61 selects the next source. 60 selects the previous one.
+    // Query the live binding because defaults may be absent from the preferences file.
+    private typealias IsEnabled = @convention(c) (Int32) -> Bool
+    private typealias GetValue = @convention(c) (Int32, UnsafeMutablePointer<UInt16>,
+        UnsafeMutablePointer<UInt16>, UnsafeMutablePointer<UInt32>) -> Int32
+
+    static func read() -> Status {
+        let handle = UnsafeMutableRawPointer(bitPattern: -2)
+        if let check = dlsym(handle, "CGSIsSymbolicHotKeyEnabled"),
+           let get = dlsym(handle, "CGSGetSymbolicHotKeyValue") {
+            let enabled = unsafeBitCast(check, to: IsEnabled.self)
+            guard enabled(61) else { return .disabled }
+            var character: UInt16 = 0, key: UInt16 = 0
+            var flags: UInt32 = 0
+            let readValue = unsafeBitCast(get, to: GetValue.self)
+            guard readValue(61, &character, &key, &flags) == 0 else { return .unavailable }
+            return validate(key: Int(key), modifiers: Int(flags))
+        }
+
+        let domain = UserDefaults.standard.persistentDomain(forName: "com.apple.symbolichotkeys")
+        let bindings = domain?["AppleSymbolicHotKeys"] as? [String: Any]
+        guard let item = bindings?["61"] as? [String: Any],
+              let enabled = item["enabled"] as? Bool else { return .unavailable }
+        guard enabled else { return .disabled }
+        guard let value = item["value"] as? [String: Any],
+              let params = value["parameters"] as? [Int], params.count == 3 else { return .unavailable }
+        return validate(key: params[1], modifiers: params[2])
+    }
+
+    static func validate(key: Int, modifiers: Int) -> Status {
+        guard key != 0xffff else { return .disabled }
+        guard (0...127).contains(key), modifiers >= 0,
+              !Self.modifiers.contains(where: { $0.1 == key }) else { return .unavailable }
+        let flags = CGEventFlags(rawValue: UInt64(modifiers))
+        let supported = Self.modifiers.reduce(CGEventFlags.maskNumericPad) { $0.union($1.0) }
+        guard flags.isSubset(of: supported) else { return .unavailable }
+        return .active(NextInputShortcut(key: CGKeyCode(key), flags: flags))
+    }
+}
+
 struct ContentView: View {
+    @State private var nextShortcut: NextInputShortcut.Status = .unavailable
+
     private static let disabledShortcutValue = "__disabled__"
     private static let delayFormatter: NumberFormatter = {
         let formatter = NumberFormatter()
@@ -19,11 +84,6 @@ struct ContentView: View {
         return formatter
     }()
 
-    @State private var inputSources:
-        [(
-            String,
-            String
-        )] = []
     @State private var inputText = ""
     @StateObject private var configManager = ConfigManager.shared
     @State private var orderedInputSourceIdList:
@@ -88,6 +148,7 @@ struct ContentView: View {
                 HStack(spacing: 8) {
                     Button("Reload") {
                         configManager.loadConfiguration()
+                        nextShortcut = NextInputShortcut.read()
                         refreshConfiguredInputMethods()
                     }
 
@@ -98,6 +159,28 @@ struct ContentView: View {
                 }
 
                 Toggle("Open at Login", isOn: launchAtLoginBinding())
+
+                HStack {
+                    switch nextShortcut {
+                    case .active(let shortcut):
+                        Text("Next input source: \(shortcut.label)")
+                            .foregroundStyle(.secondary)
+                    case .disabled:
+                        Label("Enable “Select next source in Input menu” in Keyboard Shortcuts → Input Sources.",
+                              systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    case .unavailable:
+                        Label("Cannot read the next input source shortcut. Check Keyboard Shortcuts → Input Sources.",
+                              systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    }
+                    Button("Keyboard Settings") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                }
+                .font(.caption)
 
                 if launchAtLoginRequiresApproval {
                     HStack(spacing: 8) {
@@ -155,7 +238,19 @@ struct ContentView: View {
                     Text("Input Methods")
                         .font(.headline)
                     Spacer()
-                    Text("Drag to match the macOS menu order.")
+                    Toggle("Follow macOS order", isOn: Binding(
+                        get: { configManager.followsSystemOrder },
+                        set: { enabled in
+                            configManager.setFollowSystemOrder(enabled)
+                            refreshConfiguredInputMethods()
+                        }
+                    ))
+                }
+
+                if !configManager.usingSystemOrder {
+                    Text(configManager.followsSystemOrder
+                         ? "System order unavailable. Drag to match the macOS menu."
+                         : "Drag to match the macOS menu order.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -168,8 +263,10 @@ struct ContentView: View {
                         let (id, _) = element
 
                         HStack(spacing: 12) {
-                            Image(systemName: "line.3.horizontal")
-                                .foregroundColor(.secondary)
+                            if !configManager.usingSystemOrder {
+                                Image(systemName: "line.3.horizontal")
+                                    .foregroundColor(.secondary)
+                            }
 
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(configManager.getInputMethodDisplayName(for: id))
@@ -203,7 +300,7 @@ struct ContentView: View {
                         .padding(.vertical, 6)
                         .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
                     }
-                    .onMove(perform: moveInputMethods)
+                    .onMove(perform: configManager.usingSystemOrder ? nil : moveInputMethods)
                 }
                 .listStyle(.plain)
                 .frame(minHeight: 220, maxHeight: 380)
@@ -212,21 +309,23 @@ struct ContentView: View {
         .padding(18)
         .frame(minWidth: 640, minHeight: 620)
         .onAppear {
-            inputSources = getInputMethods()
-            print(
-                inputSources.map({
-                    ($0.1, nil) as (String, String?)
-                })
-            )
-            // Load input method list from configuration manager
-            orderedInputSourceIdList = configManager.getInputMethodList()
-            registerHotKeys()
-            
+            nextShortcut = NextInputShortcut.read()
+            refreshConfiguredInputMethods()
+
             // Print configuration file path for user reference
             print("Configuration file path: \(configManager.getConfigFilePath())")
 
             checkAccessibilityPermission()
             refreshLaunchAtLoginState()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            nextShortcut = NextInputShortcut.read()
+            refreshSystemOrder()
+        }
+        .onReceive(DistributedNotificationCenter.default().publisher(
+            for: Notification.Name(kTISNotifyEnabledKeyboardInputSourcesChanged as String)
+        ).receive(on: RunLoop.main)) { _ in
+            refreshSystemOrder()
         }
         .onDisappear {
             stopModifierOnlyMonitor()
@@ -350,6 +449,14 @@ struct ContentView: View {
         NSWorkspace.shared.open(url)
     }
 
+    func refreshSystemOrder() {
+        guard configManager.followsSystemOrder else { return }
+        let updated = configManager.getInputMethodList()
+        guard !orderedInputSourceIdList.elementsEqual(updated, by: { $0.0 == $1.0 }) else { return }
+        orderedInputSourceIdList = updated
+        registerHotKeys()
+    }
+
     func refreshConfiguredInputMethods() {
         orderedInputSourceIdList = configManager.getInputMethodList()
         registerHotKeys()
@@ -440,6 +547,7 @@ struct ContentView: View {
         let modifiers = configManager.getModifiers()
         stopModifierOnlyMonitor()
 
+        hotKeyList.removeAll()
         hotKeyList = orderedInputSourceIdList.compactMap {
             (
                 id,
@@ -595,97 +703,40 @@ struct ContentView: View {
             )
             return
         }
-        if currentPosition == targetPosition {
+        guard currentPosition != targetPosition else { return }
+        guard case .active(let shortcut) = nextShortcut else {
+            NSSound.beep()
             return
-        } else if currentPosition < targetPosition {
-            let spaceCount = targetPosition - currentPosition
-            print("Switching IME from \(currentInputMode) to \(targetInputSourceId); simulated Ctrl+Option+Space count: \(spaceCount)")
-            simulateKeyPress(spaceCount: spaceCount)
-        } else {
-            let spaceCount = inputSourceIdList.count - currentPosition
-                + targetPosition
-            print("Switching IME from \(currentInputMode) to \(targetInputSourceId); simulated Ctrl+Option+Space count: \(spaceCount)")
-            simulateKeyPress(spaceCount: spaceCount)
         }
+        let count = (targetPosition - currentPosition + inputSourceIdList.count) % inputSourceIdList.count
+        simulateKeyPress(shortcut, count: count)
     }
 
-    func simulateKeyPress(
-        spaceCount: Int = 1
-    ) {
-        let wait = { () -> Void in
-            usleep(
-                16000
-            )
+    func simulateKeyPress(_ shortcut: NextInputShortcut, count: Int) {
+        let source = CGEventSource(stateID: .hidSystemState)
+        let modifiers = NextInputShortcut.modifiers.filter { shortcut.flags.contains($0.0) }
+        var flags = CGEventFlags()
+
+        func post(_ key: CGKeyCode, down: Bool, flags: CGEventFlags) {
+            let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: down)
+            event?.flags = flags
+            event?.post(tap: .cghidEventTap)
         }
-        let source = CGEventSource(
-            stateID: .hidSystemState
-        )
 
-        let optionKeyCode: CGKeyCode = 0x3A
-        let controlKeyCode: CGKeyCode = 0x3B
-        let spaceKeyCode: CGKeyCode = 0x31
-
-        let optionKeyDown = CGEvent(
-            keyboardEventSource: source,
-            virtualKey: optionKeyCode,
-            keyDown: true
-        )
-        let controlKeyDown = CGEvent(
-            keyboardEventSource: source,
-            virtualKey: controlKeyCode,
-            keyDown: true
-        )
-        let spaceKeyDown = CGEvent(
-            keyboardEventSource: source,
-            virtualKey: spaceKeyCode,
-            keyDown: true
-        )
-        let spaceKeyUp = CGEvent(
-            keyboardEventSource: source,
-            virtualKey: 0x31,
-            keyDown: false
-        )
-        let flags: CGEventFlags = [
-            .maskAlternate,
-            .maskControl,
-        ]
-        spaceKeyDown?.flags = flags
-        spaceKeyUp?.flags = flags
-        let controlKeyUp = CGEvent(
-            keyboardEventSource: source,
-            virtualKey: controlKeyCode,
-            keyDown: false
-        )
-        let optionKeyUp = CGEvent(
-            keyboardEventSource: source,
-            virtualKey: optionKeyCode,
-            keyDown: false
-        )
-
-        optionKeyDown?.post(
-            tap: .cghidEventTap
-        )
-        controlKeyDown?.post(
-            tap: .cghidEventTap
-        )
-        for _ in 0..<spaceCount {
-            spaceKeyDown?.post(
-                tap: .cghidEventTap
-            )
-
-            wait()
-            spaceKeyUp?.post(
-                tap: .cghidEventTap
-            )
+        for (flag, key, _) in modifiers {
+            flags.insert(flag)
+            post(CGKeyCode(key), down: true, flags: flags)
         }
-        wait()
-
-        controlKeyUp?.post(
-            tap: .cghidEventTap
-        )
-        optionKeyUp?.post(
-            tap: .cghidEventTap
-        )
+        for _ in 0..<count {
+            post(shortcut.key, down: true, flags: shortcut.flags)
+            usleep(16000)
+            post(shortcut.key, down: false, flags: shortcut.flags)
+        }
+        usleep(16000)
+        for (flag, key, _) in modifiers.reversed() {
+            flags.remove(flag)
+            post(CGKeyCode(key), down: false, flags: flags)
+        }
     }
 
     func getCurrentInputMethodId() -> String {
@@ -701,61 +752,6 @@ struct ContentView: View {
         return "Unknown"
     }
 
-    func getInputMethods() -> [(
-        String,
-        String
-    )] {
-        let inputSourceNSArray =
-            TISCreateInputSourceList(
-                nil,
-                false
-            ).takeRetainedValue() as NSArray
-        let inputSources = inputSourceNSArray as! [TISInputSource]
-        let filteredInputSources = inputSources.filter({
-            guard
-                let cfType = TISGetInputSourceProperty(
-                    $0,
-                    kTISPropertyInputSourceIsSelectCapable
-                )
-            else {
-                return false
-            }
-            return Unmanaged<AnyObject>.fromOpaque(
-                cfType
-            ).takeUnretainedValue() as! Bool
-        })
-        return filteredInputSources.compactMap { source in
-            guard
-                let localizedName = Unmanaged<CFString>.fromOpaque(
-                    TISGetInputSourceProperty(
-                        source,
-                        kTISPropertyLocalizedName
-                    )
-                ).takeUnretainedValue() as String?,
-                let inputSourceID = Unmanaged<CFString>.fromOpaque(
-                    TISGetInputSourceProperty(
-                        source,
-                        kTISPropertyInputSourceID
-                    )
-                ).takeUnretainedValue() as String?
-            else {
-                return nil
-            }
-            if !inputSourceID.contains(
-                "inputmethod"
-            )
-                && !inputSourceID.contains(
-                    "keylayout"
-                )
-            {
-                return nil
-            }
-            return (
-                localizedName,
-                inputSourceID
-            )
-        }
-    }
 }
 
 #Preview {
